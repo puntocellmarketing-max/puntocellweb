@@ -4,6 +4,7 @@ import mysql from "mysql2/promise";
 export const runtime = "nodejs";
 
 type SyncPayload = {
+  accion?: "vendedores";
   local: {
     host: string;
     port?: number;
@@ -28,6 +29,8 @@ type SyncPayload = {
     ultimoPagoHasta?: string | null;
     diasAtrasoMin?: number | null;
     saldoMin?: number | null;
+    vendedor?: string | null;
+    soloExclusivo?: boolean;
     anioFacturaPendiente?: number | null;
     soloTelefonosValidos?: boolean;
   };
@@ -68,6 +71,8 @@ type RunSyncConfig = {
   ultimoPagoHasta: string | null;
   diasAtrasoMin: number | null;
   saldoMin: number | null;
+  vendedor: string | null;
+  soloExclusivo: boolean;
   anioFacturaPendiente: number | null;
   soloTelefonosValidos: boolean;
   limit: number | null;
@@ -214,6 +219,17 @@ export async function POST(req: Request) {
       );
     }
 
+    if (body.accion === "vendedores") {
+      const conn = await mysql.createConnection({host:localHost,port:localPort,
+        database:localDb,user:localUser,password:localPass,charset:"utf8mb4",connectTimeout:15000});
+      try {
+        const [vendedores] = await conn.query(`
+          SELECT DISTINCT Vendedor AS nombre
+          FROM ve_vendedor WHERE TRIM(Vendedor) <> '' ORDER BY Vendedor`);
+        return NextResponse.json({ok:true,vendedores});
+      } finally { await conn.end(); }
+    }
+
     if (!cloudHost || !cloudDb || !cloudUser) {
       return NextResponse.json(
         { ok: false, error: "Faltan datos de conexión nube." },
@@ -221,6 +237,13 @@ export async function POST(req: Request) {
       );
     }
 
+    const raw = body.filters?.vendedor;
+    const vendedor = raw ?? null;
+    const soloExclusivo = body.filters?.soloExclusivo ?? false;
+    if ((vendedor !== null && (typeof vendedor !== "string" || !vendedor.trim())) ||
+        typeof soloExclusivo !== "boolean" || (soloExclusivo && vendedor === null)) {
+      return NextResponse.json({ok:false,error:"Seleccioná un vendedor válido."},{status:400});
+    }
     const codCategoria = safeNumberOrNull(body.filters?.codCategoria);
     const categoria = safeStringOrNull(body.filters?.categoria);
 
@@ -270,6 +293,7 @@ export async function POST(req: Request) {
       ultimoPagoHasta,
       diasAtrasoMin,
       saldoMin,
+      vendedor, soloExclusivo,
       anioFacturaPendiente,
       soloTelefonosValidos,
       limit,
@@ -284,6 +308,7 @@ export async function POST(req: Request) {
       ultimoPagoHasta,
       diasAtrasoMin,
       saldoMin,
+      vendedor, soloExclusivo,
       anioFacturaPendiente,
       soloTelefonosValidos,
       limit,
@@ -332,7 +357,7 @@ export async function POST(req: Request) {
             ultimoPagoHasta ?? "(sin filtro)"
           }, dias_atraso_min: ${diasAtrasoMin ?? "(sin filtro)"}, saldo_min: ${
             saldoMin ?? "(sin filtro)"
-          }, factura_pendiente_anio: ${anioFacturaPendiente ?? "(sin filtro)"}, solo_validos: ${soloTelefonosValidos ? "SI" : "NO"}`
+          }, vendedor: ${vendedor ?? "todos"}, exclusivos: ${soloExclusivo ? "SI":"NO"}, factura_pendiente_anio: ${anioFacturaPendiente ?? "(sin filtro)"}, solo_validos: ${soloTelefonosValidos ? "SI" : "NO"}`
         ]
       );
     } finally {
@@ -431,6 +456,22 @@ async function runSyncJob(jobId: string, cfg: RunSyncConfig) {
       params.push(cfg.saldoMin);
     }
 
+    if (cfg.vendedor !== null) {
+      where.push("v.dias_atraso >= 1 AND v.saldo > 0");
+      where.push(`EXISTS (SELECT 1 FROM ve_venta f
+        JOIN ve_vendedor vd ON vd.codVendedor = f.codVendedor
+        WHERE f.codCliente = v.codCliente AND f.Estado <> 'ANU'
+          AND vd.Vendedor = ?)`);
+      params.push(cfg.vendedor);
+      if (cfg.soloExclusivo) {
+        where.push(`NOT EXISTS (SELECT 1 FROM ve_venta otra
+          JOIN ve_vendedor vd2 ON vd2.codVendedor = otra.codVendedor
+          WHERE otra.codCliente = v.codCliente AND otra.Estado <> 'ANU'
+          AND vd2.Vendedor <> ?)`);
+        params.push(cfg.vendedor);
+      }
+    }
+
     if (cfg.anioFacturaPendiente !== null) {
       // Usa un rango de fechas en vez de YEAR(Fecha) para aprovechar mejor
       // el índice existente de ve_venta por (codCliente, Fecha).
@@ -442,12 +483,14 @@ async function runSyncJob(jobId: string, cfg: RunSyncConfig) {
             AND vv.Fecha >= ?
             AND vv.Fecha < ?
             AND vv.Estado = 'PEN'
+            ${cfg.vendedor !== null ? "AND EXISTS (SELECT 1 FROM ve_vendedor va WHERE va.codVendedor = vv.codVendedor AND va.Vendedor = ?)" : ""}
         )
       `);
       params.push(
         `${cfg.anioFacturaPendiente}-01-01`,
         `${cfg.anioFacturaPendiente + 1}-01-01`
       );
+      if (cfg.vendedor !== null) params.push(cfg.vendedor);
     }
 
     if (cfg.soloTelefonosValidos) {

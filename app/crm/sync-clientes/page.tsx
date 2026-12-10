@@ -23,6 +23,8 @@ type FormState = {
   ultimoPagoHasta: string;
   diasAtrasoMin: string;
   saldoMin: string;
+  vendedor: string;
+  soloExclusivo: boolean;
   anioFacturaPendiente: string;
   soloTelefonosValidos: boolean;
 
@@ -79,6 +81,8 @@ export default function SyncClientesPage() {
     ultimoPagoHasta: "",
     diasAtrasoMin: "1",
     saldoMin: "1",
+    vendedor: "",
+    soloExclusivo: false,
     anioFacturaPendiente: "",
     soloTelefonosValidos: true,
 
@@ -95,13 +99,20 @@ export default function SyncClientesPage() {
 
   const pollRef = useRef<NodeJS.Timeout | null>(null);
 
+  const [vendedores, setVendedores] = useState<{nombre:string}[]>([]);
+  const [buscando, setBuscando] = useState(false);
+  useEffect(() => { setJob(null); }, [form]);
   function updateField<K extends keyof FormState>(key: K, value: FormState[K]) {
-    setForm((prev) => ({ ...prev, [key]: value }));
+    if (loading || buscando) return;
+    if (key.startsWith("local")) setVendedores([]);
+    setForm(prev => ({...prev, [key]:value,
+      ...(key.startsWith("local") ? {vendedor:"",soloExclusivo:false} : {})}));
+
   }
 
   const canSubmit = useMemo(() => {
     return Boolean(
-      form.localHost.trim() &&
+      !buscando && form.localHost.trim() &&
         form.localDatabase.trim() &&
         form.localUser.trim() &&
         form.localView.trim() &&
@@ -109,15 +120,14 @@ export default function SyncClientesPage() {
         form.cloudDatabase.trim() &&
         form.cloudUser.trim()
     );
-  }, [form]);
+  }, [form, buscando]);
 
   const isJobFinished = useMemo(() => {
     if (!job) return false;
 
     return (
       job.status === "success" ||
-      job.status === "error" ||
-      (job.totalLeidos > 0 && job.totalProcesados >= job.totalLeidos)
+      job.status === "error"
     );
   }, [job]);
 
@@ -125,6 +135,27 @@ export default function SyncClientesPage() {
     if (!job) return false;
     return job.status === "success" && job.totalValidos > 0;
   }, [job]);
+
+  async function cargarVendedores() {
+    setBuscando(true);
+    setErrorMsg("");
+    try {
+      const res = await fetch("/api/crm/sync-clientes/start", {
+        method: "POST", headers: {"Content-Type":"application/json"},
+        body: JSON.stringify({accion:"vendedores", local:{
+          host:form.localHost, port:Number(form.localPort || 3306),
+          database:form.localDatabase, user:form.localUser,
+          password:form.localPassword, view:form.localView
+        }})
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok || !Array.isArray(data.vendedores) || !data.vendedores.length)
+        throw new Error(data.error || "No se encontraron vendedores.");
+      setVendedores(data.vendedores);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "No se pudo cargar la lista.");
+    } finally { setBuscando(false); }
+  }
 
   async function loadCatalogos() {
     try {
@@ -152,6 +183,7 @@ export default function SyncClientesPage() {
     }
   }
 
+  const activeJob = useRef("");
   async function fetchJobStatus(id: string) {
     const res = await fetch(`/api/crm/sync-clientes/status/${id}`, {
       cache: "no-store",
@@ -163,14 +195,13 @@ export default function SyncClientesPage() {
       throw new Error(data?.error || "No se pudo consultar el estado del job.");
     }
 
+    if (activeJob.current !== id) return true;
     const nextJob = data.job as SyncJob;
     setJob(nextJob);
 
     const terminado =
       nextJob.status === "success" ||
-      nextJob.status === "error" ||
-      (nextJob.totalLeidos > 0 &&
-        nextJob.totalProcesados >= nextJob.totalLeidos);
+      nextJob.status === "error";
 
     if (terminado) {
       setLoading(false);
@@ -180,19 +211,10 @@ export default function SyncClientesPage() {
         pollRef.current = null;
       }
 
-      if (
-        nextJob.status === "running" &&
-        nextJob.totalLeidos > 0 &&
-        nextJob.totalProcesados >= nextJob.totalLeidos
-      ) {
-        setJob({
-          ...nextJob,
-          status: "success",
-          stage: "finished",
-          progress: 100,
-        });
-      }
+
+      activeJob.current = "";
     }
+    return terminado;
   }
 
   async function handleSubmit(e: React.FormEvent) {
@@ -224,6 +246,8 @@ export default function SyncClientesPage() {
             password: form.cloudPassword,
           },
           filters: {
+            vendedor: form.vendedor || null,
+            soloExclusivo: form.soloExclusivo,
             codCategoria: form.codCategoria ? Number(form.codCategoria) : null,
             codZona: form.codZona ? Number(form.codZona) : null,
             ultimoPagoDesde: form.ultimoPagoDesde || null,
@@ -247,7 +271,8 @@ export default function SyncClientesPage() {
         throw new Error(data?.error || "No se pudo iniciar la sincronización.");
       }
 
-      await fetchJobStatus(data.jobId);
+      activeJob.current = data.jobId;
+      if (await fetchJobStatus(data.jobId)) return;
 
       pollRef.current = setInterval(() => {
         fetchJobStatus(data.jobId).catch((err) => {
@@ -403,9 +428,30 @@ export default function SyncClientesPage() {
 
         <CardSection
           title="Filtros del sync"
-          subtitle="Dejalos vacíos si no querés aplicarlos."
+          subtitle="Al elegir vendedor se exige saldo positivo y al menos un día de atraso."
         >
           <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+            <div>
+              <SelectField label="Vendedor" options={vendedores}
+                valueKey="nombre" labelKey="nombre" placeholder="Todos los vendedores"
+                value={form.vendedor} disabled={buscando || loading || !vendedores.length}
+                onChange={nombre => setForm(prev => ({...prev, vendedor:nombre, soloExclusivo:!!nombre}))} />
+              <button type="button" className="mt-2 text-sm font-medium text-blue-700"
+                disabled={loading || buscando} onClick={cargarVendedores}>
+                {buscando ? "Cargando…" : "Cargar vendedores"}
+              </button>
+            </div>
+            <div className="self-center text-sm">
+              <label className="flex gap-2 items-center">
+                <input type="checkbox" checked={form.soloExclusivo}
+                  disabled={!form.vendedor || loading || buscando}
+                  onChange={e => updateField("soloExclusivo",e.target.checked)} />
+                Solo exclusivos
+              </label>
+              <p className="mt-1 text-xs text-slate-600">{form.vendedor && !form.soloExclusivo
+                ? "Incluye clientes compartidos. El saldo y el atraso son del cliente completo."
+                : "Se revisa todo el historial, incluso compras pagadas. Se ignoran las anuladas."}</p>
+            </div>
             <SelectField
               label="Categoría"
               value={form.codCategoria}
